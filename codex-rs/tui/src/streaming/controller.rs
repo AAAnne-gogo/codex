@@ -1,254 +1,237 @@
-use crate::history_cell;
 use crate::history_cell::HistoryCell;
-use codex_core::config::Config;
+use crate::history_cell::{self};
+use crate::render::line_utils::prefix_lines;
+use crate::style::proposed_plan_style;
+use ratatui::prelude::Stylize;
 use ratatui::text::Line;
+use std::time::Duration;
+use std::time::Instant;
 
-use super::HeaderEmitter;
 use super::StreamState;
-
-/// Sink for history insertions and animation control.
-pub(crate) trait HistorySink {
-    fn insert_history_cell(&self, cell: Box<dyn HistoryCell>);
-    fn start_commit_animation(&self);
-    fn stop_commit_animation(&self);
-}
-
-/// Concrete sink backed by `AppEventSender`.
-pub(crate) struct AppEventHistorySink(pub(crate) crate::app_event_sender::AppEventSender);
-
-impl HistorySink for AppEventHistorySink {
-    fn insert_history_cell(&self, cell: Box<dyn crate::history_cell::HistoryCell>) {
-        self.0
-            .send(crate::app_event::AppEvent::InsertHistoryCell(cell))
-    }
-    fn start_commit_animation(&self) {
-        self.0
-            .send(crate::app_event::AppEvent::StartCommitAnimation)
-    }
-    fn stop_commit_animation(&self) {
-        self.0.send(crate::app_event::AppEvent::StopCommitAnimation)
-    }
-}
-
-type Lines = Vec<Line<'static>>;
 
 /// Controller that manages newline-gated streaming, header emission, and
 /// commit animation across streams.
 pub(crate) struct StreamController {
-    config: Config,
-    header: HeaderEmitter,
     state: StreamState,
-    active: bool,
     finishing_after_drain: bool,
+    header_emitted: bool,
 }
 
 impl StreamController {
-    pub(crate) fn new(config: Config) -> Self {
+    pub(crate) fn new(width: Option<usize>) -> Self {
         Self {
-            config,
-            header: HeaderEmitter::new(),
-            state: StreamState::new(),
-            active: false,
+            state: StreamState::new(width),
             finishing_after_drain: false,
+            header_emitted: false,
         }
-    }
-
-    pub(crate) fn reset_headers_for_new_turn(&mut self) {
-        self.header.reset_for_new_turn();
-    }
-
-    pub(crate) fn is_write_cycle_active(&self) -> bool {
-        self.active
-    }
-
-    pub(crate) fn clear_all(&mut self) {
-        self.state.clear();
-        self.active = false;
-        self.finishing_after_drain = false;
-        // leave header state unchanged; caller decides when to reset
-    }
-
-    /// Begin an answer stream. Does not emit header yet; it is emitted on first commit.
-    pub(crate) fn begin(&mut self, _sink: &impl HistorySink) {
-        // Starting a new stream cancels any pending finish-from-previous-stream animation.
-        if !self.active {
-            self.header.reset_for_stream();
-        }
-        self.finishing_after_drain = false;
-        self.active = true;
     }
 
     /// Push a delta; if it contains a newline, commit completed lines and start animation.
-    pub(crate) fn push_and_maybe_commit(&mut self, delta: &str, sink: &impl HistorySink) {
-        if !self.active {
-            return;
-        }
-        let cfg = self.config.clone();
+    pub(crate) fn push(&mut self, delta: &str) -> bool {
         let state = &mut self.state;
-        // Record that at least one delta was received for this stream
         if !delta.is_empty() {
             state.has_seen_delta = true;
         }
         state.collector.push_delta(delta);
         if delta.contains('\n') {
-            let newly_completed = state.collector.commit_complete_lines(&cfg);
+            let newly_completed = state.collector.commit_complete_lines();
             if !newly_completed.is_empty() {
                 state.enqueue(newly_completed);
-                sink.start_commit_animation();
-            }
-        }
-    }
-
-    /// Finalize the active stream. If `flush_immediately` is true, drain and emit now.
-    pub(crate) fn finalize(&mut self, flush_immediately: bool, sink: &impl HistorySink) -> bool {
-        if !self.active {
-            return false;
-        }
-        let cfg = self.config.clone();
-        // Finalize collector first.
-        let remaining = {
-            let state = &mut self.state;
-            state.collector.finalize_and_drain(&cfg)
-        };
-        if flush_immediately {
-            // Collect all output first to avoid emitting headers when there is no content.
-            let mut out_lines: Lines = Vec::new();
-            {
-                let state = &mut self.state;
-                if !remaining.is_empty() {
-                    state.enqueue(remaining);
-                }
-                let step = state.drain_all();
-                out_lines.extend(step.history);
-            }
-            if !out_lines.is_empty() {
-                // Insert as a HistoryCell so display drops the header while transcript keeps it.
-                sink.insert_history_cell(Box::new(history_cell::AgentMessageCell::new(
-                    out_lines,
-                    self.header.maybe_emit_header(),
-                )));
-            }
-
-            // Cleanup
-            self.state.clear();
-            // Allow a subsequent block in this turn to emit its header.
-            self.header.allow_reemit_in_turn();
-            // Also clear the per-stream emitted flag so the header can render again.
-            self.header.reset_for_stream();
-            self.active = false;
-            self.finishing_after_drain = false;
-            true
-        } else {
-            if !remaining.is_empty() {
-                let state = &mut self.state;
-                state.enqueue(remaining);
-            }
-            // Spacer animated out
-            self.state.enqueue(vec![Line::from("")]);
-            self.finishing_after_drain = true;
-            sink.start_commit_animation();
-            false
-        }
-    }
-
-    /// Step animation: commit at most one queued line and handle end-of-drain cleanup.
-    pub(crate) fn on_commit_tick(&mut self, sink: &impl HistorySink) -> bool {
-        if !self.active {
-            return false;
-        }
-        let step = { self.state.step() };
-        if !step.history.is_empty() {
-            sink.insert_history_cell(Box::new(history_cell::AgentMessageCell::new(
-                step.history,
-                self.header.maybe_emit_header(),
-            )));
-        }
-
-        let is_idle = self.state.is_idle();
-        if is_idle {
-            sink.stop_commit_animation();
-            if self.finishing_after_drain {
-                // Reset and notify
-                self.state.clear();
-                // Allow a subsequent block in this turn to emit its header.
-                self.header.allow_reemit_in_turn();
-                // Also clear the per-stream emitted flag so the header can render again.
-                self.header.reset_for_stream();
-                self.active = false;
-                self.finishing_after_drain = false;
                 return true;
             }
         }
         false
     }
 
-    /// Apply a full final answer: replace queued content with only the remaining tail,
-    /// then finalize immediately and notify completion.
-    pub(crate) fn apply_final_answer(&mut self, message: &str, sink: &impl HistorySink) -> bool {
-        self.apply_full_final(message, sink)
-    }
-
-    fn apply_full_final(&mut self, message: &str, sink: &impl HistorySink) -> bool {
-        self.begin(sink);
-
+    /// Finalize the active stream. Drain and emit now.
+    pub(crate) fn finalize(&mut self) -> Option<Box<dyn HistoryCell>> {
+        // Finalize collector first.
+        let remaining = {
+            let state = &mut self.state;
+            state.collector.finalize_and_drain()
+        };
+        // Collect all output first to avoid emitting headers when there is no content.
+        let mut out_lines = Vec::new();
         {
             let state = &mut self.state;
-            // Only inject the final full message if we have not seen any deltas for this stream.
-            // If deltas were received, rely on the collector's existing buffer to avoid duplication.
-            if !state.has_seen_delta && !message.is_empty() {
-                // normalize to end with newline
-                let mut msg = message.to_owned();
-                if !msg.ends_with('\n') {
-                    msg.push('\n');
-                }
+            if !remaining.is_empty() {
+                state.enqueue(remaining);
+            }
+            let step = state.drain_all();
+            out_lines.extend(step);
+        }
 
-                // replace while preserving already committed count
-                let committed = state.collector.committed_count();
-                state
-                    .collector
-                    .replace_with_and_mark_committed(&msg, committed);
+        // Cleanup
+        self.state.clear();
+        self.finishing_after_drain = false;
+        self.emit(out_lines)
+    }
+
+    /// Step animation: commit at most one queued line and handle end-of-drain cleanup.
+    pub(crate) fn on_commit_tick(&mut self) -> (Option<Box<dyn HistoryCell>>, bool) {
+        let step = self.state.step();
+        (self.emit(step), self.state.is_idle())
+    }
+
+    /// Step animation: commit at most `max_lines` queued lines.
+    ///
+    /// This is intended for adaptive catch-up drains. Callers should keep `max_lines` bounded; a
+    /// very large value can collapse perceived animation into a single jump.
+    pub(crate) fn on_commit_tick_batch(
+        &mut self,
+        max_lines: usize,
+    ) -> (Option<Box<dyn HistoryCell>>, bool) {
+        let step = self.state.drain_n(max_lines.max(1));
+        (self.emit(step), self.state.is_idle())
+    }
+
+    /// Returns the current number of queued lines waiting to be displayed.
+    pub(crate) fn queued_lines(&self) -> usize {
+        self.state.queued_len()
+    }
+
+    /// Returns the age of the oldest queued line.
+    pub(crate) fn oldest_queued_age(&self, now: Instant) -> Option<Duration> {
+        self.state.oldest_queued_age(now)
+    }
+
+    fn emit(&mut self, lines: Vec<Line<'static>>) -> Option<Box<dyn HistoryCell>> {
+        if lines.is_empty() {
+            return None;
+        }
+        Some(Box::new(history_cell::AgentMessageCell::new(lines, {
+            let header_emitted = self.header_emitted;
+            self.header_emitted = true;
+            !header_emitted
+        })))
+    }
+}
+
+/// Controller that streams proposed plan markdown into a styled plan block.
+pub(crate) struct PlanStreamController {
+    state: StreamState,
+    header_emitted: bool,
+    top_padding_emitted: bool,
+}
+
+impl PlanStreamController {
+    pub(crate) fn new(width: Option<usize>) -> Self {
+        Self {
+            state: StreamState::new(width),
+            header_emitted: false,
+            top_padding_emitted: false,
+        }
+    }
+
+    /// Push a delta; if it contains a newline, commit completed lines and start animation.
+    pub(crate) fn push(&mut self, delta: &str) -> bool {
+        let state = &mut self.state;
+        if !delta.is_empty() {
+            state.has_seen_delta = true;
+        }
+        state.collector.push_delta(delta);
+        if delta.contains('\n') {
+            let newly_completed = state.collector.commit_complete_lines();
+            if !newly_completed.is_empty() {
+                state.enqueue(newly_completed);
+                return true;
             }
         }
-        self.finalize(true, sink)
+        false
+    }
+
+    /// Finalize the active stream. Drain and emit now.
+    pub(crate) fn finalize(&mut self) -> Option<Box<dyn HistoryCell>> {
+        let remaining = {
+            let state = &mut self.state;
+            state.collector.finalize_and_drain()
+        };
+        let mut out_lines = Vec::new();
+        {
+            let state = &mut self.state;
+            if !remaining.is_empty() {
+                state.enqueue(remaining);
+            }
+            let step = state.drain_all();
+            out_lines.extend(step);
+        }
+
+        self.state.clear();
+        self.emit(out_lines, true)
+    }
+
+    /// Step animation: commit at most one queued line and handle end-of-drain cleanup.
+    pub(crate) fn on_commit_tick(&mut self) -> (Option<Box<dyn HistoryCell>>, bool) {
+        let step = self.state.step();
+        (self.emit(step, false), self.state.is_idle())
+    }
+
+    /// Step animation: commit at most `max_lines` queued lines.
+    ///
+    /// This is intended for adaptive catch-up drains. Callers should keep `max_lines` bounded; a
+    /// very large value can collapse perceived animation into a single jump.
+    pub(crate) fn on_commit_tick_batch(
+        &mut self,
+        max_lines: usize,
+    ) -> (Option<Box<dyn HistoryCell>>, bool) {
+        let step = self.state.drain_n(max_lines.max(1));
+        (self.emit(step, false), self.state.is_idle())
+    }
+
+    /// Returns the current number of queued plan lines waiting to be displayed.
+    pub(crate) fn queued_lines(&self) -> usize {
+        self.state.queued_len()
+    }
+
+    /// Returns the age of the oldest queued plan line.
+    pub(crate) fn oldest_queued_age(&self, now: Instant) -> Option<Duration> {
+        self.state.oldest_queued_age(now)
+    }
+
+    fn emit(
+        &mut self,
+        lines: Vec<Line<'static>>,
+        include_bottom_padding: bool,
+    ) -> Option<Box<dyn HistoryCell>> {
+        if lines.is_empty() && !include_bottom_padding {
+            return None;
+        }
+
+        let mut out_lines: Vec<Line<'static>> = Vec::new();
+        let is_stream_continuation = self.header_emitted;
+        if !self.header_emitted {
+            out_lines.push(vec!["• ".dim(), "Proposed Plan".bold()].into());
+            out_lines.push(Line::from(" "));
+            self.header_emitted = true;
+        }
+
+        let mut plan_lines: Vec<Line<'static>> = Vec::new();
+        if !self.top_padding_emitted {
+            plan_lines.push(Line::from(" "));
+            self.top_padding_emitted = true;
+        }
+        plan_lines.extend(lines);
+        if include_bottom_padding {
+            plan_lines.push(Line::from(" "));
+        }
+
+        let plan_style = proposed_plan_style();
+        let plan_lines = prefix_lines(plan_lines, "  ".into(), "  ".into())
+            .into_iter()
+            .map(|line| line.style(plan_style))
+            .collect::<Vec<_>>();
+        out_lines.extend(plan_lines);
+
+        Some(Box::new(history_cell::new_proposed_plan_stream(
+            out_lines,
+            is_stream_continuation,
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codex_core::config::Config;
-    use codex_core::config::ConfigOverrides;
-    use std::cell::RefCell;
-
-    fn test_config() -> Config {
-        let overrides = ConfigOverrides {
-            cwd: std::env::current_dir().ok(),
-            ..Default::default()
-        };
-        match Config::load_with_cli_overrides(vec![], overrides) {
-            Ok(c) => c,
-            Err(e) => panic!("load test config: {e}"),
-        }
-    }
-
-    struct TestSink {
-        pub lines: RefCell<Vec<Vec<Line<'static>>>>,
-    }
-    impl TestSink {
-        fn new() -> Self {
-            Self {
-                lines: RefCell::new(Vec::new()),
-            }
-        }
-    }
-    impl HistorySink for TestSink {
-        fn insert_history_cell(&self, cell: Box<dyn crate::history_cell::HistoryCell>) {
-            // For tests, store the transcript representation of the cell.
-            self.lines.borrow_mut().push(cell.transcript_lines());
-        }
-        fn start_commit_animation(&self) {}
-        fn stop_commit_animation(&self) {}
-    }
 
     fn lines_to_plain_strings(lines: &[ratatui::text::Line<'_>]) -> Vec<String> {
         lines
@@ -263,12 +246,10 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn controller_loose_vs_tight_with_commit_ticks_matches_full() {
-        let cfg = test_config();
-        let mut ctrl = StreamController::new(cfg.clone());
-        let sink = TestSink::new();
-        ctrl.begin(&sink);
+    #[tokio::test]
+    async fn controller_loose_vs_tight_with_commit_ticks_matches_full() {
+        let mut ctrl = StreamController::new(None);
+        let mut lines = Vec::new();
 
         // Exact deltas from the session log (section: Loose vs. tight list items)
         let deltas = vec![
@@ -342,36 +323,30 @@ mod tests {
         ];
 
         // Simulate streaming with a commit tick attempt after each delta.
-        for d in &deltas {
-            ctrl.push_and_maybe_commit(d, &sink);
-            let _ = ctrl.on_commit_tick(&sink);
+        for d in deltas.iter() {
+            ctrl.push(d);
+            while let (Some(cell), idle) = ctrl.on_commit_tick() {
+                lines.extend(cell.transcript_lines(u16::MAX));
+                if idle {
+                    break;
+                }
+            }
         }
         // Finalize and flush remaining lines now.
-        let _ = ctrl.finalize(true, &sink);
+        if let Some(cell) = ctrl.finalize() {
+            lines.extend(cell.transcript_lines(u16::MAX));
+        }
 
-        // Flatten sink output and strip the header that the controller inserts (blank + "codex").
-        let mut flat: Vec<ratatui::text::Line<'static>> = Vec::new();
-        for batch in sink.lines.borrow().iter() {
-            for l in batch {
-                flat.push(l.clone());
-            }
-        }
-        // Drop leading blank and header line if present.
-        if !flat.is_empty() && lines_to_plain_strings(&[flat[0].clone()])[0].is_empty() {
-            flat.remove(0);
-        }
-        if !flat.is_empty() {
-            let s0 = lines_to_plain_strings(&[flat[0].clone()])[0].clone();
-            if s0 == "codex" {
-                flat.remove(0);
-            }
-        }
-        let streamed = lines_to_plain_strings(&flat);
+        let streamed: Vec<_> = lines_to_plain_strings(&lines)
+            .into_iter()
+            // skip • and 2-space indentation
+            .map(|s| s.chars().skip(2).collect::<String>())
+            .collect();
 
         // Full render of the same source
         let source: String = deltas.iter().copied().collect();
         let mut rendered: Vec<ratatui::text::Line<'static>> = Vec::new();
-        crate::markdown::append_markdown(&source, &mut rendered, &cfg);
+        crate::markdown::append_markdown(&source, None, &mut rendered);
         let rendered_strs = lines_to_plain_strings(&rendered);
 
         assert_eq!(streamed, rendered_strs);
