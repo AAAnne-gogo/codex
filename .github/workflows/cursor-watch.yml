@@ -1,0 +1,178 @@
+name: cursor-watch
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions cron runs in UTC. This is 09:00 Asia/Shanghai.
+    - cron: "0 1 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create or load tracking issue
+        id: tracking
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const core = require("@actions/core");
+            const fs = require("fs");
+            const path = require("path");
+
+            const issueTitle = "Cursor Daily Watch";
+            const markerStart = "<!-- cursor-watch-state";
+            const markerEnd = "-->";
+            const statePath = path.join(process.env.RUNNER_TEMP, "cursor-watch-state-in.json");
+
+            const formatBody = (state, issueNumber) => [
+              "This issue is maintained automatically by `.github/workflows/cursor-watch.yml`.",
+              "",
+              "- Schedule: 09:00 Asia/Shanghai (01:00 UTC)",
+              "- Sources: Cursor changelog, blog, and official X posts",
+              "",
+              `Tracking issue: #${issueNumber}`,
+              "",
+              `${markerStart}\n${JSON.stringify(state, null, 2)}\n${markerEnd}`,
+            ].join("\n");
+
+            const { owner, repo } = context.repo;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: "open",
+              per_page: 100,
+            });
+
+            let issue = issues.find(
+              candidate => !candidate.pull_request && candidate.title === issueTitle
+            );
+
+            if (!issue) {
+              const initialState = { seen_ids: [], updated_at: null };
+              const created = await github.rest.issues.create({
+                owner,
+                repo,
+                title: issueTitle,
+                body: formatBody(initialState, 0),
+              });
+              issue = created.data;
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issue.number,
+                body: formatBody(initialState, issue.number),
+              });
+            }
+
+            const match = issue.body?.match(/<!-- cursor-watch-state\s*([\s\S]*?)\s*-->/);
+            let state = { seen_ids: [], updated_at: null };
+            if (match?.[1]) {
+              try {
+                state = JSON.parse(match[1]);
+              } catch (error) {
+                core.warning(`Failed to parse stored state: ${error}`);
+              }
+            }
+
+            fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+            core.setOutput("issue_number", String(issue.number));
+            core.setOutput("issue_title", issue.title);
+            core.setOutput("state_path", statePath);
+
+      - name: Check Cursor updates
+        id: check
+        continue-on-error: true
+        run: >
+          python3 scripts/check_cursor_updates.py
+          --state-in "${{ steps.tracking.outputs.state_path }}"
+          --state-out "$RUNNER_TEMP/cursor-watch-state-out.json"
+          --report-out "$RUNNER_TEMP/cursor-watch-report.md"
+          --results-out "$RUNNER_TEMP/cursor-watch-results.json"
+
+      - name: Add run summary
+        if: always()
+        run: tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/cursor-watch-report.md"
+
+      - name: Publish digest and persist state
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          ISSUE_NUMBER: ${{ steps.tracking.outputs.issue_number }}
+        with:
+          script: |
+            const core = require("@actions/core");
+            const fs = require("fs");
+            const path = require("path");
+
+            const { owner, repo } = context.repo;
+            const issueNumber = Number(process.env.ISSUE_NUMBER);
+            const resultsPath = path.join(process.env.RUNNER_TEMP, "cursor-watch-results.json");
+            const reportPath = path.join(process.env.RUNNER_TEMP, "cursor-watch-report.md");
+            const statePath = path.join(process.env.RUNNER_TEMP, "cursor-watch-state-out.json");
+
+            const results = JSON.parse(fs.readFileSync(resultsPath, "utf8"));
+            const report = fs.readFileSync(reportPath, "utf8");
+            const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+
+            const stateBlock = `<!-- cursor-watch-state\n${JSON.stringify(state, null, 2)}\n-->`;
+            const issueBody = [
+              "This issue is maintained automatically by `.github/workflows/cursor-watch.yml`.",
+              "",
+              "- Schedule: 09:00 Asia/Shanghai (01:00 UTC)",
+              "- Sources: Cursor changelog, blog, and official X posts",
+              `- Last run: ${results.generated_at}`,
+              "",
+              stateBlock,
+            ].join("\n");
+
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: issueBody,
+            });
+
+            if (results.total_new_items > 0) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: report,
+              });
+              core.info(`Posted digest with ${results.total_new_items} new items.`);
+              return;
+            }
+
+            core.info("No new items detected; issue state updated without a comment.");
+
+      - name: Fail if every source is unavailable
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          results_path = Path(os.environ["RUNNER_TEMP"]) / "cursor-watch-results.json"
+          results = json.loads(results_path.read_text(encoding="utf-8"))
+          sys.exit(0 if results["successful_sources"] else 1)
+          PY
