@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>个人旅行规划 | Travel Planner</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div>
+        <h1>个人旅行规划网站</h1>
+        <p class="subtitle">从灵感到落地的一站式行程与预算管理</p>
+      </div>
+      <div class="header-actions">
+        <button id="export-button" type="button">导出 JSON</button>
+        <button id="import-button" type="button">导入 JSON</button>
+        <button id="reset-button" type="button" class="danger">重置全部数据</button>
+        <input id="import-file-input" type="file" accept="application/json" hidden />
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="card">
+        <h2>1) 旅行基本信息</h2>
+        <form id="trip-form" class="grid-form">
+          <label>
+            旅行名称
+            <input name="title" type="text" placeholder="例如：2026 日本关西自由行" required />
+          </label>
+          <label>
+            开始日期
+            <input name="startDate" type="date" />
+          </label>
+          <label>
+            结束日期
+            <input name="endDate" type="date" />
+          </label>
+          <label>
+            总预算 (¥)
+            <input name="totalBudget" type="number" min="0" step="0.01" value="0" />
+          </label>
+          <label>
+            旅行节奏
+            <select name="pace">
+              <option value="休闲">休闲</option>
+              <option value="平衡">平衡</option>
+              <option value="紧凑">紧凑</option>
+            </select>
+          </label>
+          <label class="full-width">
+            备注
+            <textarea name="notes" rows="3" placeholder="记录目标、偏好、注意事项"></textarea>
+          </label>
+          <button type="submit">保存基本信息</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>2) 目的地管理</h2>
+        <form id="destination-form" class="grid-form">
+          <input name="destinationId" type="hidden" />
+          <label>
+            城市
+            <input name="name" type="text" placeholder="东京" required />
+          </label>
+          <label>
+            国家 / 地区
+            <input name="country" type="text" placeholder="日本" required />
+          </label>
+          <label>
+            入住日期
+            <input name="startDate" type="date" />
+          </label>
+          <label>
+            离开日期
+            <input name="endDate" type="date" />
+          </label>
+          <label class="full-width">
+            备注
+            <input name="note" type="text" placeholder="例如：住在新宿，交通方便" />
+          </label>
+          <button type="submit">添加 / 更新目的地</button>
+          <button id="cancel-destination-edit" type="button" class="secondary">取消编辑</button>
+        </form>
+        <div id="destinations-list" class="list"></div>
+      </section>
+
+      <section class="card">
+        <h2>3) 每日行程</h2>
+        <form id="itinerary-day-form" class="grid-form">
+          <input name="dayId" type="hidden" />
+          <label>
+            日期
+            <input name="date" type="date" required />
+          </label>
+          <label>
+            关联目的地
+            <select name="destinationId">
+              <option value="">未指定</option>
+            </select>
+          </label>
+          <button type="submit">添加 / 更新行程日</button>
+          <button id="cancel-day-edit" type="button" class="secondary">取消编辑</button>
+        </form>
+
+        <form id="activity-form" class="grid-form">
+          <input name="activityId" type="hidden" />
+          <label>
+            所属行程日
+            <select name="dayId" required></select>
+          </label>
+          <label>
+            时间
+            <input name="time" type="time" />
+          </label>
+          <label>
+            活动名称
+            <input name="title" type="text" placeholder="浅草寺参观" required />
+          </label>
+          <label>
+            地点
+            <input name="location" type="text" placeholder="浅草寺" />
+          </label>
+          <label>
+            预估费用 (¥)
+            <input name="cost" type="number" min="0" step="0.01" value="0" />
+          </label>
+          <label class="full-width">
+            备注
+            <input name="note" type="text" placeholder="例如：提前 30 分钟到场" />
+          </label>
+          <button type="submit">添加 / 更新活动</button>
+          <button id="cancel-activity-edit" type="button" class="secondary">取消编辑</button>
+        </form>
+
+        <div id="itinerary-days-list" class="list"></div>
+      </section>
+
+      <section class="card">
+        <h2>4) 预算管理</h2>
+        <form id="expense-form" class="grid-form">
+          <input name="expenseId" type="hidden" />
+          <label>
+            日期
+            <input name="date" type="date" required />
+          </label>
+          <label>
+            分类
+            <select name="category" required>
+              <option value="交通">交通</option>
+              <option value="住宿">住宿</option>
+              <option value="餐饮">餐饮</option>
+              <option value="门票">门票</option>
+              <option value="其他">其他</option>
+            </select>
+          </label>
+          <label>
+            金额 (¥)
+            <input name="amount" type="number" min="0" step="0.01" required />
+          </label>
+          <label class="full-width">
+            备注
+            <input name="note" type="text" placeholder="例如：东京地铁三日券" />
+          </label>
+          <button type="submit">记录 / 更新支出</button>
+          <button id="cancel-expense-edit" type="button" class="secondary">取消编辑</button>
+        </form>
+        <div id="budget-summary"></div>
+        <div id="expense-list" class="list"></div>
+      </section>
+
+      <section class="card">
+        <h2>5) 清单管理</h2>
+        <form id="checklist-form" class="grid-form">
+          <input name="itemId" type="hidden" />
+          <label>
+            类型
+            <select name="type">
+              <option value="packing">打包清单</option>
+              <option value="todo">出行待办</option>
+            </select>
+          </label>
+          <label class="full-width">
+            内容
+            <input name="text" type="text" placeholder="例如：护照、充电器、国际漫游开通" required />
+          </label>
+          <button type="submit">添加 / 更新清单项</button>
+          <button id="cancel-checklist-edit" type="button" class="secondary">取消编辑</button>
+        </form>
+
+        <div class="checklist-columns">
+          <div>
+            <h3>打包清单</h3>
+            <div id="packing-list" class="list"></div>
+          </div>
+          <div>
+            <h3>出行待办</h3>
+            <div id="todo-list" class="list"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <p id="status-message" class="status-message" aria-live="polite"></p>
+
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
